@@ -47,23 +47,6 @@ WM_TRAY_ICON = WM_USER + 101
 WM_CMD_CALL = WM_APP + 1
 
 SW_RESTORE = 9
-WH_KEYBOARD_LL = 13
-HC_ACTION = 0
-LLKHF_ALTDOWN = 0x20
-
-VK_TAB = 0x09
-VK_SHIFT = 0x10
-VK_CONTROL = 0x11
-VK_MENU = 0x12
-VK_ESCAPE = 0x1B
-VK_LEFT = 0x25
-VK_UP = 0x26
-VK_RIGHT = 0x27
-VK_DOWN = 0x28
-VK_LWIN = 0x5B
-VK_RWIN = 0x5C
-VK_LMENU = 0xA4
-VK_RMENU = 0xA5
 
 TIMER_REASSERT_ID = 1
 TIMER_KEEPALIVE_ID = 2
@@ -133,7 +116,6 @@ WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wt.HWND, wt.UINT, WPARAM, LPARAM)
 WINEVENTPROC = ctypes.WINFUNCTYPE(
     None, wt.HANDLE, wt.DWORD, wt.HWND, wt.LONG, wt.LONG, wt.DWORD, wt.DWORD
 )
-HOOKPROC = ctypes.WINFUNCTYPE(LRESULT, ctypes.c_int, WPARAM, LPARAM)
 
 user32.GetWindowTextLengthW.argtypes = [wt.HWND]
 user32.GetWindowTextLengthW.restype = ctypes.c_int
@@ -155,6 +137,8 @@ user32.SetForegroundWindow.argtypes = [wt.HWND]
 user32.SetForegroundWindow.restype = wt.BOOL
 user32.BringWindowToTop.argtypes = [wt.HWND]
 user32.BringWindowToTop.restype = wt.BOOL
+user32.SwitchToThisWindow.argtypes = [wt.HWND, wt.BOOL]
+user32.SwitchToThisWindow.restype = None
 user32.IsIconic.argtypes = [wt.HWND]
 user32.IsIconic.restype = wt.BOOL
 user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
@@ -163,14 +147,6 @@ user32.AttachThreadInput.argtypes = [wt.DWORD, wt.DWORD, wt.BOOL]
 user32.AttachThreadInput.restype = wt.BOOL
 user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
 user32.GetWindowThreadProcessId.restype = wt.DWORD
-user32.SetWindowsHookExW.argtypes = [ctypes.c_int, HOOKPROC, wt.HINSTANCE, wt.DWORD]
-user32.SetWindowsHookExW.restype = wt.HANDLE
-user32.UnhookWindowsHookEx.argtypes = [wt.HANDLE]
-user32.UnhookWindowsHookEx.restype = wt.BOOL
-user32.CallNextHookEx.argtypes = [wt.HANDLE, ctypes.c_int, WPARAM, LPARAM]
-user32.CallNextHookEx.restype = LRESULT
-user32.GetAsyncKeyState.argtypes = [ctypes.c_int]
-user32.GetAsyncKeyState.restype = ctypes.c_short
 user32.RegisterWindowMessageW.argtypes = [wt.LPCWSTR]
 user32.RegisterWindowMessageW.restype = wt.UINT
 user32.CreateWindowExW.argtypes = [
@@ -188,6 +164,10 @@ user32.CreateWindowExW.argtypes = [
     wt.LPVOID,
 ]
 user32.CreateWindowExW.restype = wt.HWND
+user32.DestroyWindow.argtypes = [wt.HWND]
+user32.DestroyWindow.restype = wt.BOOL
+user32.UnregisterClassW.argtypes = [wt.LPCWSTR, wt.HINSTANCE]
+user32.UnregisterClassW.restype = wt.BOOL
 user32.SetWinEventHook.argtypes = [
     wt.DWORD,
     wt.DWORD,
@@ -243,16 +223,6 @@ class GUID(ctypes.Structure):
         ("Data2", wt.WORD),
         ("Data3", wt.WORD),
         ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-
-class KBDLLHOOKSTRUCT(ctypes.Structure):
-    _fields_ = [
-        ("vkCode", wt.DWORD),
-        ("scanCode", wt.DWORD),
-        ("flags", wt.DWORD),
-        ("time", wt.DWORD),
-        ("dwExtraInfo", ctypes.c_size_t),
     ]
 
 
@@ -470,11 +440,6 @@ def get_foreground_app_window() -> tuple[int, int]:
     return hwnd, pid
 
 
-def is_alt_key_down() -> bool:
-    """Return True if Alt key is currently held down."""
-    return bool(user32.GetAsyncKeyState(VK_MENU) & 0x8000)
-
-
 def activate_window(hwnd: int) -> bool:
     """Bring hwnd to foreground and restore it if minimized."""
     if not hwnd or not user32.IsWindow(hwnd):
@@ -495,7 +460,11 @@ def activate_window(hwnd: int) -> bool:
         if target_tid and target_tid != cur_tid and target_tid != fg_tid:
             attached_target = bool(user32.AttachThreadInput(cur_tid, target_tid, True))
         user32.BringWindowToTop(hwnd)
-        return bool(user32.SetForegroundWindow(hwnd))
+        ok = bool(user32.SetForegroundWindow(hwnd))
+        if not ok or user32.GetForegroundWindow() != hwnd:
+            user32.SwitchToThisWindow(hwnd, True)
+            ok = user32.GetForegroundWindow() == hwnd or bool(user32.SetForegroundWindow(hwnd))
+        return ok
     finally:
         if attached_target:
             user32.AttachThreadInput(cur_tid, target_tid, False)
@@ -548,6 +517,7 @@ class TaskbarController:
     HOTKEY_TARGET_ID = 1001
     HOTKEY_ACTIVE_ID = 1002
     HOTKEY_SELF_ID = 1003
+    HOTKEY_SWITCH_ID = 1004
 
     MENU_SHOW_UI = 2001
     MENU_RESTORE_ALL = 2002
@@ -558,32 +528,24 @@ class TaskbarController:
         on_toggle_target: Callable[[], None],
         on_toggle_active: Callable[[], None],
         on_toggle_self: Callable[[], None],
+        on_quick_switch: Callable[[], None],
         on_state_changed: Callable[[str], None],
         on_tray_show_ui: Callable[[], None],
         on_tray_restore_all: Callable[[], None],
         on_tray_exit: Callable[[], None],
-        on_alttab_step: Callable[[int], None] | None = None,
-        on_alttab_commit: Callable[[], None] | None = None,
-        on_alttab_cancel: Callable[[], None] | None = None,
     ) -> None:
         self._on_toggle_target = on_toggle_target
         self._on_toggle_active = on_toggle_active
         self._on_toggle_self = on_toggle_self
+        self._on_quick_switch = on_quick_switch
         self._on_state_changed = on_state_changed
         self._on_tray_show_ui = on_tray_show_ui
         self._on_tray_restore_all = on_tray_restore_all
         self._on_tray_exit = on_tray_exit
-        self._on_alttab_step = on_alttab_step
-        self._on_alttab_commit = on_alttab_commit
-        self._on_alttab_cancel = on_alttab_cancel
 
         self._hidden_hwnds: set[int] = set()
         self._pending_reassert: set[int] = set()
         self._self_hwnd: int = 0
-        self._alt_tab_enabled = False
-        self._switcher_active = False
-        self._kb_hook: wt.HANDLE | None = None
-        self._kb_hook_proc_ref: HOOKPROC | None = None
         self._lock = threading.Lock()
         self._cmd_queue: queue.Queue[tuple[Callable[[], object], threading.Event, list[object]]] = (
             queue.Queue()
@@ -592,6 +554,7 @@ class TaskbarController:
         self._ready_event = threading.Event()
         self._init_error: BaseException | None = None
         self._hwnd: int = 0
+        self._class_name: str = ""
         self._taskbar: _TaskbarListCOM | None = None
         self._taskbar_created_msg: int = 0
         self._wndproc_ref: WNDPROC | None = None
@@ -644,24 +607,30 @@ class TaskbarController:
             user32.DispatchMessageW(ctypes.byref(msg))
 
         self._cleanup_on_thread()
+        if self._hwnd:
+            user32.DestroyWindow(self._hwnd)
+            self._hwnd = 0
+        if self._class_name:
+            user32.UnregisterClassW(self._class_name, kernel32.GetModuleHandleW(None))
+            self._class_name = ""
         ole32.CoUninitialize()
 
     def _create_message_window(self) -> None:
         hinst = kernel32.GetModuleHandleW(None)
-        class_name = f"TaskbarHideWin32Helper_{os.getpid()}"
+        self._class_name = f"TaskbarHideWin32Helper_{os.getpid()}_{id(self)}"
         self._wndproc_ref = WNDPROC(self._wnd_proc)
 
         wc = WNDCLASSEXW()
         wc.cbSize = ctypes.sizeof(WNDCLASSEXW)
         wc.lpfnWndProc = self._wndproc_ref
         wc.hInstance = hinst
-        wc.lpszClassName = class_name
+        wc.lpszClassName = self._class_name
         user32.RegisterClassExW(ctypes.byref(wc))
 
         # Top-level invisible window (not HWND_MESSAGE) so it receives TaskbarCreated broadcasts
         hwnd = user32.CreateWindowExW(
             0,
-            class_name,
+            self._class_name,
             "TaskbarHideHelper",
             WS_OVERLAPPED,
             0,
@@ -731,6 +700,8 @@ class TaskbarController:
                 self._on_toggle_active()
             elif wparam == self.HOTKEY_SELF_ID:
                 self._on_toggle_self()
+            elif wparam == self.HOTKEY_SWITCH_ID:
+                self._on_quick_switch()
             return 0
 
         if msg == WM_TIMER:
@@ -834,7 +805,6 @@ class TaskbarController:
             user32.DestroyMenu(menu)
 
     def _cleanup_on_thread(self) -> None:
-        self._uninstall_keyboard_hook()
         for hook, _cb in self._hook_refs:
             user32.UnhookWinEvent(hook)
         self._hook_refs.clear()
@@ -845,6 +815,7 @@ class TaskbarController:
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_TARGET_ID)
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_ACTIVE_ID)
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_SELF_ID)
+            user32.UnregisterHotKey(self._hwnd, self.HOTKEY_SWITCH_ID)
             self._remove_tray_icon()
 
         if self._taskbar:
@@ -857,97 +828,9 @@ class TaskbarController:
             self._taskbar.dispose()
             self._taskbar = None
 
-    def _has_hidden_targets(self) -> bool:
-        with self._lock:
-            if not self._hidden_hwnds:
-                return False
-            if self._self_hwnd and self._hidden_hwnds == {self._self_hwnd}:
-                return False
-            return True
-
-    def _install_keyboard_hook(self) -> None:
-        if self._kb_hook is not None:
-            return
-
-        def _ll_kb_proc(n_code: int, wparam: int, lparam: int) -> int:
-            if n_code == HC_ACTION and self._alt_tab_enabled:
-                kb = ctypes.cast(lparam, ctypes.POINTER(KBDLLHOOKSTRUCT)).contents
-                is_keydown = wparam in (0x0100, 0x0104)
-                is_keyup = wparam in (0x0101, 0x0105)
-
-                if self._switcher_active:
-                    if is_keyup and kb.vkCode in (VK_LMENU, VK_RMENU, VK_MENU):
-                        self._switcher_active = False
-                        if self._on_alttab_commit:
-                            self._on_alttab_commit()
-                        return user32.CallNextHookEx(self._kb_hook, n_code, wparam, lparam)
-                    if is_keydown:
-                        if kb.vkCode == VK_TAB:
-                            shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
-                            if self._on_alttab_step:
-                                self._on_alttab_step(-1 if shift else 1)
-                            return 1
-                        if kb.vkCode in (VK_LEFT, VK_UP):
-                            if self._on_alttab_step:
-                                self._on_alttab_step(-1)
-                            return 1
-                        if kb.vkCode in (VK_RIGHT, VK_DOWN):
-                            if self._on_alttab_step:
-                                self._on_alttab_step(1)
-                            return 1
-                        if kb.vkCode == VK_ESCAPE:
-                            self._switcher_active = False
-                            if self._on_alttab_cancel:
-                                self._on_alttab_cancel()
-                            return 1
-                elif (
-                    is_keydown
-                    and kb.vkCode == VK_TAB
-                    and (kb.flags & LLKHF_ALTDOWN)
-                    and not (user32.GetAsyncKeyState(VK_CONTROL) & 0x8000)
-                    and not (user32.GetAsyncKeyState(VK_LWIN) & 0x8000)
-                    and not (user32.GetAsyncKeyState(VK_RWIN) & 0x8000)
-                    and self._has_hidden_targets()
-                ):
-                    self._switcher_active = True
-                    shift = bool(user32.GetAsyncKeyState(VK_SHIFT) & 0x8000)
-                    if self._on_alttab_step:
-                        self._on_alttab_step(-1 if shift else 1)
-                    return 1
-
-            return user32.CallNextHookEx(self._kb_hook, n_code, wparam, lparam)
-
-        self._kb_hook_proc_ref = HOOKPROC(_ll_kb_proc)
-        hook = user32.SetWindowsHookExW(WH_KEYBOARD_LL, self._kb_hook_proc_ref, None, 0)
-        if hook:
-            self._kb_hook = hook
-
-    def _uninstall_keyboard_hook(self) -> None:
-        self._switcher_active = False
-        if self._kb_hook is not None:
-            user32.UnhookWindowsHookEx(self._kb_hook)
-            self._kb_hook = None
-            self._kb_hook_proc_ref = None
-
     def set_self_hwnd(self, hwnd: int) -> None:
         with self._lock:
             self._self_hwnd = int(hwnd)
-
-    def set_switcher_active(self, active: bool) -> None:
-        self._switcher_active = bool(active)
-
-    def set_alt_tab_enabled(self, enabled: bool) -> bool:
-        """Enable or disable Alt+Tab hook when hidden target windows exist."""
-
-        def _do() -> bool:
-            self._alt_tab_enabled = bool(enabled)
-            if self._alt_tab_enabled:
-                self._install_keyboard_hook()
-                return self._kb_hook is not None
-            self._uninstall_keyboard_hook()
-            return True
-
-        return bool(self._run_on_sta(_do))
 
     def activate_window_and_keep_hidden(self, hwnd: int) -> bool:
         """Activate a window on the calling thread and keep it hidden from Taskbar."""
@@ -1012,6 +895,7 @@ class TaskbarController:
         target_hk: HotkeySpec,
         active_hk: HotkeySpec,
         self_hk: HotkeySpec | None = None,
+        switch_hk: HotkeySpec | None = None,
     ) -> tuple[bool, str]:
         """Register (or update) global hotkeys. Returns (ok, error_message)."""
 
@@ -1019,6 +903,7 @@ class TaskbarController:
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_TARGET_ID)
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_ACTIVE_ID)
             user32.UnregisterHotKey(self._hwnd, self.HOTKEY_SELF_ID)
+            user32.UnregisterHotKey(self._hwnd, self.HOTKEY_SWITCH_ID)
 
             specs: list[tuple[int, HotkeySpec]] = [
                 (self.HOTKEY_TARGET_ID, target_hk),
@@ -1026,6 +911,8 @@ class TaskbarController:
             ]
             if self_hk is not None:
                 specs.append((self.HOTKEY_SELF_ID, self_hk))
+            if switch_hk is not None:
+                specs.append((self.HOTKEY_SWITCH_ID, switch_hk))
 
             seen: set[HotkeySpec] = set()
             for hk_id, hk in specs:
@@ -1046,7 +933,7 @@ class TaskbarController:
             return True, ""
 
         result = self._run_on_sta(_do)
-        return result  # type: ignore[return-value]
+        return result if result is not None else (False, "Hết thời gian chờ Win32 controller.")  # type: ignore[return-value]
 
     def set_tray_icon(self, visible: bool, tooltip: str = "Ẩn biểu tượng Taskbar") -> None:
         def _do() -> None:

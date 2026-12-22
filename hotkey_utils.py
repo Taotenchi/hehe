@@ -69,4 +69,5 @@ class HotkeySpec:
 
 DEFAULT_TARGET_HOTKEY = HotkeySpec(modifiers=MOD_CONTROL | MOD_ALT, vk=ord("H"))
 DEFAULT_ACTIVE_HOTKEY = HotkeySpec(modifiers=MOD_CONTROL | MOD_ALT | MOD_SHIFT, vk=ord("H"))
+DEFAULT_SWITCH_HOTKEY = HotkeySpec(modifiers=MOD_ALT, vk=ord("1"))
 DEFAULT_SELF_HOTKEY = HotkeySpec(modifiers=MOD_CONTROL | MOD_ALT, vk=ord("M"))

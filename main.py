@@ -2,8 +2,8 @@
 
 Cho phép chọn một cửa sổ ứng dụng đang mở và nhấn phím tắt toàn cục để ẩn
 biểu tượng khỏi Taskbar trong khi ứng dụng vẫn chạy bình thường (Wi-Fi, tải file,
-tiến trình nền không bị ảnh hưởng) và vẫn xuất hiện trong Alt + Tab.
-Nhấn phím tắt lần nữa để hiện lại biểu tượng trên Taskbar.
+tiến trình nền không bị ảnh hưởng). Alt + Tab gốc chỉ hiển thị các ứng dụng đang hiện;
+nhấn Alt + 1 để chuyển thẳng qua cửa sổ đang ẩn và nhấn Alt + 1 lần nữa để quay lại.
 """
 
 from __future__ import annotations
@@ -14,11 +14,11 @@ import os
 import tkinter as tk
 from pathlib import Path
 from tkinter import messagebox, ttk
-from typing import Callable
 
 from hotkey_utils import (
     DEFAULT_ACTIVE_HOTKEY,
     DEFAULT_SELF_HOTKEY,
+    DEFAULT_SWITCH_HOTKEY,
     DEFAULT_TARGET_HOTKEY,
     KEY_OPTIONS,
     MOD_ALT,
@@ -31,10 +31,11 @@ from hotkey_utils import (
 from win32_helper import (
     TaskbarController,
     WindowInfo,
+    activate_window,
     enumerate_windows,
     get_foreground_app_window,
     get_window_title,
-    is_alt_key_down,
+    resolve_app_window,
     user32,
 )
 
@@ -60,6 +61,7 @@ class HotkeyDialog(tk.Toplevel):
         parent: tk.Tk,
         target_hk: HotkeySpec,
         active_hk: HotkeySpec,
+        switch_hk: HotkeySpec,
         self_hk: HotkeySpec,
     ) -> None:
         super().__init__(parent)
@@ -68,7 +70,7 @@ class HotkeyDialog(tk.Toplevel):
         self.transient(parent)
         self.grab_set()
 
-        self.result: tuple[HotkeySpec, HotkeySpec, HotkeySpec] | None = None
+        self.result: tuple[HotkeySpec, HotkeySpec, HotkeySpec, HotkeySpec] | None = None
 
         frame = ttk.Frame(self, padding=16)
         frame.pack(fill="both", expand=True)
@@ -85,10 +87,16 @@ class HotkeyDialog(tk.Toplevel):
             label="Phím tắt 2 — Ẩn/Hiện cửa sổ đang active:",
             hk=active_hk,
         )
-        self._self_vars = self._build_hotkey_row(
+        self._switch_vars = self._build_hotkey_row(
             frame,
             row=4,
-            label="Phím tắt 3 — Ẩn/Hiện cửa sổ công cụ này:",
+            label="Phím tắt 3 — Chuyển qua cửa sổ ẩn / Quay lại:",
+            hk=switch_hk,
+        )
+        self._self_vars = self._build_hotkey_row(
+            frame,
+            row=6,
+            label="Phím tắt 4 — Ẩn/Hiện cửa sổ công cụ này:",
             hk=self_hk,
         )
 
@@ -96,10 +104,10 @@ class HotkeyDialog(tk.Toplevel):
             frame,
             text="Lưu ý: Mỗi phím tắt cần chọn ít nhất một phím bổ trợ (Ctrl, Alt, Shift hoặc Win).",
             foreground="#555555",
-        ).grid(row=6, column=0, columnspan=5, sticky="w", pady=(8, 12))
+        ).grid(row=8, column=0, columnspan=5, sticky="w", pady=(8, 12))
 
         btns = ttk.Frame(frame)
-        btns.grid(row=7, column=0, columnspan=5, sticky="e")
+        btns.grid(row=9, column=0, columnspan=5, sticky="e")
         ttk.Button(btns, text="Hủy", command=self.destroy).pack(side="right", padx=(8, 0))
         ttk.Button(btns, text="Lưu phím tắt", command=self._on_save).pack(side="right")
 
@@ -165,189 +173,24 @@ class HotkeyDialog(tk.Toplevel):
     def _on_save(self) -> None:
         hk1 = self._collect(self._target_vars)
         hk2 = self._collect(self._active_vars)
-        hk3 = self._collect(self._self_vars)
-        if hk1 is None or hk2 is None or hk3 is None:
+        hk3 = self._collect(self._switch_vars)
+        hk4 = self._collect(self._self_vars)
+        if hk1 is None or hk2 is None or hk3 is None or hk4 is None:
             messagebox.showwarning(
                 "Phím tắt không hợp lệ",
                 "Mỗi phím tắt cần chọn ít nhất một phím bổ trợ (Ctrl / Alt / Shift / Win).",
                 parent=self,
             )
             return
-        if len({hk1, hk2, hk3}) < 3:
+        if len({hk1, hk2, hk3, hk4}) < 4:
             messagebox.showwarning(
                 "Trùng phím tắt",
-                "Cả 3 phím tắt phải khác nhau.",
+                "Cả 4 phím tắt phải khác nhau.",
                 parent=self,
             )
             return
-        self.result = (hk1, hk2, hk3)
+        self.result = (hk1, hk2, hk3, hk4)
         self.destroy()
-
-
-class AltTabSwitcher:
-    """Clean borderless Alt+Tab overlay shown when hidden target windows exist."""
-
-    def __init__(
-        self,
-        parent: tk.Tk,
-        on_commit: Callable[[int], None],
-        on_cancel: Callable[[], None],
-    ) -> None:
-        self._parent = parent
-        self._on_commit = on_commit
-        self._on_cancel = on_cancel
-        self._popup: tk.Toplevel | None = None
-        self._items: list[WindowInfo] = []
-        self._row_frames: list[tuple[tk.Frame, tk.Label, tk.Label, tk.Label]] = []
-        self._index = 0
-        self._poll_job: str | None = None
-
-    @property
-    def is_open(self) -> bool:
-        return self._popup is not None and self._popup.winfo_exists()
-
-    def step(self, direction: int, windows: list[WindowInfo]) -> None:
-        if not self.is_open:
-            if not windows:
-                self.cancel()
-                return
-            self._items = windows
-            self._index = 1 if len(windows) > 1 and direction > 0 else (len(windows) - 1 if direction < 0 else 0)
-            self._open_popup()
-        else:
-            if not self._items:
-                self.cancel()
-                return
-            self._index = (self._index + direction) % len(self._items)
-            self._refresh_selection()
-
-    def _open_popup(self) -> None:
-        popup = tk.Toplevel(self._parent)
-        popup.overrideredirect(True)
-        popup.attributes("-topmost", True)
-        popup.configure(bg="#181C24", padx=12, pady=12)
-        self._popup = popup
-        self._row_frames.clear()
-
-        header = tk.Label(
-            popup,
-            text="Chuyển cửa sổ (Alt + Tab) — Bao gồm ứng dụng đang ẩn Taskbar",
-            bg="#181C24",
-            fg="#9CA3AF",
-            font=("Segoe UI", 9, "bold"),
-            anchor="w",
-        )
-        header.pack(fill="x", pady=(0, 8))
-
-        max_items = min(len(self._items), 12)
-        self._items = self._items[:max_items]
-        self._index = min(self._index, len(self._items) - 1)
-
-        for idx, win in enumerate(self._items):
-            row = tk.Frame(popup, bg="#222834", padx=10, pady=7, cursor="hand2")
-            row.pack(fill="x", pady=2)
-
-            badge_text = "ẨN TASKBAR" if win.is_hidden else "ĐANG HIỆN"
-            badge_fg = "#FBBF24" if win.is_hidden else "#60A5FA"
-            badge = tk.Label(
-                row,
-                text=badge_text,
-                bg="#222834",
-                fg=badge_fg,
-                font=("Segoe UI", 8, "bold"),
-                width=12,
-                anchor="w",
-            )
-            badge.pack(side="left")
-
-            proc = tk.Label(
-                row,
-                text=win.process_name,
-                bg="#222834",
-                fg="#D1D5DB",
-                font=("Segoe UI", 9, "bold"),
-                width=18,
-                anchor="w",
-            )
-            proc.pack(side="left", padx=(6, 8))
-
-            title_text = win.title if len(win.title) <= 68 else f"{win.title[:65]}..."
-            title = tk.Label(
-                row,
-                text=title_text,
-                bg="#222834",
-                fg="#F9FAFB",
-                font=("Segoe UI", 9),
-                anchor="w",
-            )
-            title.pack(side="left", fill="x", expand=True)
-
-            for widget in (row, badge, proc, title):
-                widget.bind("<Button-1>", lambda _e, i=idx: self._select_and_commit(i))
-
-            self._row_frames.append((row, badge, proc, title))
-
-        self._refresh_selection()
-        popup.update_idletasks()
-        sw = popup.winfo_screenwidth()
-        sh = popup.winfo_screenheight()
-        pw = max(620, popup.winfo_reqwidth())
-        ph = popup.winfo_reqheight()
-        x = max(0, (sw - pw) // 2)
-        y = max(0, (sh - ph) // 2)
-        popup.geometry(f"{pw}x{ph}+{x}+{y}")
-        popup.deiconify()
-        popup.lift()
-
-        self._poll_job = self._parent.after(40, self._schedule_alt_poll)
-
-    def _refresh_selection(self) -> None:
-        for idx, (row, badge, proc, title) in enumerate(self._row_frames):
-            selected = idx == self._index
-            bg = "#2563EB" if selected else "#222834"
-            row.configure(bg=bg)
-            badge.configure(bg=bg)
-            proc.configure(bg=bg)
-            title.configure(bg=bg)
-
-    def _schedule_alt_poll(self) -> None:
-        if not self.is_open:
-            return
-        if not is_alt_key_down():
-            self.commit()
-            return
-        self._poll_job = self._parent.after(40, self._schedule_alt_poll)
-
-    def _select_and_commit(self, idx: int) -> None:
-        self._index = idx
-        self.commit()
-
-    def commit(self) -> None:
-        target_hwnd = 0
-        if self._items and 0 <= self._index < len(self._items):
-            target_hwnd = self._items[self._index].hwnd
-        self._close_popup()
-        self._on_commit(target_hwnd)
-
-    def cancel(self) -> None:
-        self._close_popup()
-        self._on_cancel()
-
-    def _close_popup(self) -> None:
-        if self._poll_job is not None:
-            try:
-                self._parent.after_cancel(self._poll_job)
-            except tk.TclError:
-                pass
-            self._poll_job = None
-        if self._popup is not None:
-            try:
-                self._popup.destroy()
-            except tk.TclError:
-                pass
-            self._popup = None
-        self._row_frames.clear()
-        self._items.clear()
 
 
 class TaskbarHiderApp:
@@ -355,13 +198,15 @@ class TaskbarHiderApp:
 
     def __init__(self, root: tk.Tk) -> None:
         self.root = root
-        self.root.title("Ẩn Biểu Tượng Taskbar — Giữ Alt + Tab (Windows 11)")
+        self.root.title("Ẩn Biểu Tượng Taskbar — Windows 11")
         self.root.geometry("880x620")
         self.root.minsize(780, 540)
 
         self._pid = os.getpid()
         self._windows: list[WindowInfo] = []
         self._target_hwnd: int = 0
+        self._last_hidden_hwnd: int = 0
+        self._return_hwnd: int = 0
         self._self_hwnd: int = 0
         self._is_closing = False
         self._is_withdrawn = False
@@ -369,89 +214,79 @@ class TaskbarHiderApp:
         (
             self.target_hk,
             self.active_hk,
+            self.switch_hk,
             self.self_hk,
             hide_self_tb,
             show_tray_on_hide,
-            enable_alt_tab,
         ) = self._load_config()
 
         self.hide_self_taskbar_var = tk.BooleanVar(value=hide_self_tb)
         self.show_tray_var = tk.BooleanVar(value=show_tray_on_hide)
-        self.enable_alt_tab_var = tk.BooleanVar(value=enable_alt_tab)
-
-        self.switcher = AltTabSwitcher(
-            self.root,
-            on_commit=self._on_switcher_commit,
-            on_cancel=self._on_switcher_cancel,
-        )
 
         self.controller = TaskbarController(
             on_toggle_target=lambda: self.root.after(0, self.toggle_target_window),
             on_toggle_active=lambda: self.root.after(0, self.toggle_active_window),
             on_toggle_self=lambda: self.root.after(0, self.toggle_self_visibility),
+            on_quick_switch=lambda: self.root.after(0, self.quick_switch_hidden_window),
             on_state_changed=lambda msg: self.root.after(0, lambda: self._on_async_refresh(msg)),
             on_tray_show_ui=lambda: self.root.after(0, self.restore_from_tray),
             on_tray_restore_all=lambda: self.root.after(0, self.restore_all_windows),
             on_tray_exit=lambda: self.root.after(0, self.on_exit),
-            on_alttab_step=lambda d: self.root.after(0, lambda: self._on_alttab_step(d)),
-            on_alttab_commit=lambda: self.root.after(0, self.switcher.commit),
-            on_alttab_cancel=lambda: self.root.after(0, self.switcher.cancel),
         )
 
         self._build_ui()
         self._apply_hotkeys(
             self.target_hk,
             self.active_hk,
+            self.switch_hk,
             self.self_hk,
             save=False,
             show_error_dialog=False,
         )
-        self.controller.set_alt_tab_enabled(self.enable_alt_tab_var.get())
         self.refresh_windows()
 
         self.root.protocol("WM_DELETE_WINDOW", self.on_exit)
         self.root.bind("<Unmap>", self._on_minimize_event)
         self.root.after(80, self._sync_self_taskbar_visibility)
 
-    def _load_config(self) -> tuple[HotkeySpec, HotkeySpec, HotkeySpec, bool, bool, bool]:
+    def _load_config(self) -> tuple[HotkeySpec, HotkeySpec, HotkeySpec, HotkeySpec, bool, bool]:
+        defaults = (
+            DEFAULT_TARGET_HOTKEY,
+            DEFAULT_ACTIVE_HOTKEY,
+            DEFAULT_SWITCH_HOTKEY,
+            DEFAULT_SELF_HOTKEY,
+            True,
+            False,
+        )
         if not CONFIG_PATH.exists():
-            return (
-                DEFAULT_TARGET_HOTKEY,
-                DEFAULT_ACTIVE_HOTKEY,
-                DEFAULT_SELF_HOTKEY,
-                True,
-                False,
-                True,
-            )
+            return defaults
         try:
             data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
             hk1 = HotkeySpec.from_dict(data.get("target_hotkey", {}), DEFAULT_TARGET_HOTKEY)
             hk2 = HotkeySpec.from_dict(data.get("active_hotkey", {}), DEFAULT_ACTIVE_HOTKEY)
-            hk3 = HotkeySpec.from_dict(data.get("self_hotkey", {}), DEFAULT_SELF_HOTKEY)
-            if len({hk1, hk2, hk3}) < 3:
-                hk1, hk2, hk3 = DEFAULT_TARGET_HOTKEY, DEFAULT_ACTIVE_HOTKEY, DEFAULT_SELF_HOTKEY
+            hk3 = HotkeySpec.from_dict(data.get("switch_hotkey", {}), DEFAULT_SWITCH_HOTKEY)
+            hk4 = HotkeySpec.from_dict(data.get("self_hotkey", {}), DEFAULT_SELF_HOTKEY)
+            if len({hk1, hk2, hk3, hk4}) < 4:
+                hk1, hk2, hk3, hk4 = (
+                    DEFAULT_TARGET_HOTKEY,
+                    DEFAULT_ACTIVE_HOTKEY,
+                    DEFAULT_SWITCH_HOTKEY,
+                    DEFAULT_SELF_HOTKEY,
+                )
             hide_self_tb = bool(data.get("hide_self_taskbar", True))
             show_tray = bool(data.get("show_tray_on_hide", False))
-            enable_alt_tab = bool(data.get("enable_alt_tab_switcher", True))
-            return hk1, hk2, hk3, hide_self_tb, show_tray, enable_alt_tab
+            return hk1, hk2, hk3, hk4, hide_self_tb, show_tray
         except (OSError, ValueError, TypeError):
-            return (
-                DEFAULT_TARGET_HOTKEY,
-                DEFAULT_ACTIVE_HOTKEY,
-                DEFAULT_SELF_HOTKEY,
-                True,
-                False,
-                True,
-            )
+            return defaults
 
     def _save_config(self) -> None:
         payload = {
             "target_hotkey": self.target_hk.to_dict(),
             "active_hotkey": self.active_hk.to_dict(),
+            "switch_hotkey": self.switch_hk.to_dict(),
             "self_hotkey": self.self_hk.to_dict(),
             "hide_self_taskbar": bool(self.hide_self_taskbar_var.get()),
             "show_tray_on_hide": bool(self.show_tray_var.get()),
-            "enable_alt_tab_switcher": bool(self.enable_alt_tab_var.get()),
         }
         try:
             CONFIG_PATH.write_text(
@@ -475,9 +310,9 @@ class TaskbarHiderApp:
         ttk.Label(
             header,
             text=(
-                "• Ẩn biểu tượng ứng dụng khỏi Taskbar bằng Windows Shell ITaskbarList (không ảnh hưởng tiến trình nền).\n"
-                "• Ứng dụng được ẩn vẫn chạy bình thường và vẫn xuất hiện trong Alt + Tab.\n"
-                "• Bật tùy chọn ẩn biểu tượng công cụ bên dưới để bỏ icon lông vũ Python khỏi Taskbar."
+                "• Ẩn biểu tượng ứng dụng khỏi Taskbar và Alt + Tab Windows (Alt + Tab chỉ hiển thị các ứng dụng đang hiện).\n"
+                "• Nhấn Alt + 1 để nhảy thẳng qua cửa sổ đang ẩn, và nhấn Alt + 1 lần nữa để quay về ứng dụng trước đó.\n"
+                "• Ứng dụng đang ẩn vẫn chạy bình thường (Wi-Fi, tải file, tiến trình nền không bị ảnh hưởng)."
             ),
             justify="left",
             wraplength=820,
@@ -521,15 +356,6 @@ class TaskbarHiderApp:
             variable=self.show_tray_var,
             command=self._save_config,
         ).pack(side="left", padx=(14, 0))
-
-        alt_tab_row = ttk.Frame(control_box)
-        alt_tab_row.grid(row=3, column=0, columnspan=2, sticky="ew", pady=(4, 0))
-        ttk.Checkbutton(
-            alt_tab_row,
-            text="Cho phép Alt + Tab chuyển lại các cửa sổ đang ẩn Taskbar (hiển thị bộ chuyển Alt + Tab tích hợp khi có app đang ẩn)",
-            variable=self.enable_alt_tab_var,
-            command=self._on_alt_tab_option_changed,
-        ).pack(side="left")
 
         control_box.columnconfigure(0, weight=1)
 
@@ -592,6 +418,11 @@ class TaskbarHiderApp:
         ).pack(side="left")
         ttk.Button(
             actions,
+            text="Chuyển qua / Quay lại",
+            command=self.quick_switch_hidden_window,
+        ).pack(side="left", padx=(8, 0))
+        ttk.Button(
+            actions,
             text="Hiện lại tất cả đã ẩn",
             command=self.restore_all_windows,
         ).pack(side="left", padx=(8, 0))
@@ -618,41 +449,6 @@ class TaskbarHiderApp:
         self.controller.set_self_hwnd(hwnd)
         return hwnd
 
-    def _on_alt_tab_option_changed(self) -> None:
-        self._save_config()
-        enabled = self.enable_alt_tab_var.get()
-        ok = self.controller.set_alt_tab_enabled(enabled)
-        if enabled and ok:
-            self._set_status("Đã bật Alt + Tab tích hợp cho các cửa sổ đang ẩn Taskbar.")
-        elif not enabled:
-            self._set_status("Đã tắt Alt + Tab tích hợp.")
-        else:
-            self._set_status("Không thể bật hook Alt + Tab.")
-
-    def _on_alttab_step(self, direction: int) -> None:
-        if self._is_closing:
-            return
-        if not self.switcher.is_open:
-            windows = enumerate_windows(
-                hidden_hwnds=self.controller.hidden_hwnds,
-                exclude_pid=self._pid,
-                preserve_z_order=True,
-            )
-            if not windows:
-                self.controller.set_switcher_active(False)
-                return
-            self.switcher.step(direction, windows)
-        else:
-            self.switcher.step(direction, [])
-
-    def _on_switcher_commit(self, hwnd: int) -> None:
-        self.controller.set_switcher_active(False)
-        if hwnd:
-            self.controller.activate_window_and_keep_hidden(hwnd)
-
-    def _on_switcher_cancel(self) -> None:
-        self.controller.set_switcher_active(False)
-
     def _sync_self_taskbar_visibility(self) -> None:
         if self._is_closing or self._is_withdrawn:
             return
@@ -674,26 +470,36 @@ class TaskbarHiderApp:
 
     def _update_hotkey_label(self) -> None:
         self.hotkey_info_var.set(
-            f"• Cửa sổ đã chọn: [{self.target_hk.format()}]   "
-            f"• Cửa sổ đang active: [{self.active_hk.format()}]\n"
-            f"• Ẩn/Hiện cửa sổ công cụ này: [{self.self_hk.format()}]"
+            f"• Ẩn/Hiện cửa sổ chọn: [{self.target_hk.format()}]   "
+            f"• Ẩn/Hiện cửa sổ active: [{self.active_hk.format()}]\n"
+            f"• Chuyển qua cửa sổ ẩn / Quay lại: [{self.switch_hk.format()}]   "
+            f"• Ẩn/Hiện công cụ: [{self.self_hk.format()}]"
         )
 
     def _apply_hotkeys(
         self,
         target_hk: HotkeySpec,
         active_hk: HotkeySpec,
+        switch_hk: HotkeySpec,
         self_hk: HotkeySpec,
         save: bool = True,
         show_error_dialog: bool = True,
     ) -> bool:
-        ok, err = self.controller.register_hotkeys(target_hk, active_hk, self_hk)
+        ok, err = self.controller.register_hotkeys(
+            target_hk, active_hk, self_hk=self_hk, switch_hk=switch_hk
+        )
         if not ok:
             if save:
-                self.controller.register_hotkeys(self.target_hk, self.active_hk, self.self_hk)
+                self.controller.register_hotkeys(
+                    self.target_hk,
+                    self.active_hk,
+                    self_hk=self.self_hk,
+                    switch_hk=self.switch_hk,
+                )
             else:
                 self.target_hk = target_hk
                 self.active_hk = active_hk
+                self.switch_hk = switch_hk
                 self.self_hk = self_hk
                 self._update_hotkey_label()
             if show_error_dialog:
@@ -703,6 +509,7 @@ class TaskbarHiderApp:
             return False
         self.target_hk = target_hk
         self.active_hk = active_hk
+        self.switch_hk = switch_hk
         self.self_hk = self_hk
         self._update_hotkey_label()
         if save:
@@ -710,13 +517,16 @@ class TaskbarHiderApp:
         return True
 
     def open_hotkey_dialog(self) -> None:
-        dlg = HotkeyDialog(self.root, self.target_hk, self.active_hk, self.self_hk)
+        dlg = HotkeyDialog(
+            self.root, self.target_hk, self.active_hk, self.switch_hk, self.self_hk
+        )
         self.root.wait_window(dlg)
         if dlg.result is not None:
-            hk1, hk2, hk3 = dlg.result
-            if self._apply_hotkeys(hk1, hk2, hk3, save=True):
+            hk1, hk2, hk3, hk4 = dlg.result
+            if self._apply_hotkeys(hk1, hk2, hk3, hk4, save=True):
                 self._set_status(
-                    f"Đã cập nhật phím tắt: [{hk1.format()}], [{hk2.format()}], [{hk3.format()}]."
+                    f"Đã cập nhật phím tắt: [{hk1.format()}], [{hk2.format()}], "
+                    f"[{hk3.format()}], [{hk4.format()}]."
                 )
 
     def refresh_windows(self) -> None:
@@ -810,12 +620,73 @@ class TaskbarHiderApp:
             self.refresh_windows()
             return
         if is_hidden:
+            self._last_hidden_hwnd = hwnd
             self._set_status(
-                f"Đã ẨN '{title}' khỏi Taskbar (vẫn chạy bình thường & hiện trong Alt + Tab)."
+                f"Đã ẨN '{title}' khỏi Taskbar & Alt + Tab. Nhấn [{self.switch_hk.format()}] để chuyển qua/quay lại."
             )
         else:
             self._set_status(f"Đã HIỆN LẠI '{title}' trên Taskbar.")
         self.refresh_windows()
+
+    def _resolve_switch_target(self) -> int:
+        hidden_targets = [
+            h
+            for h in self.controller.hidden_hwnds
+            if h != self._self_hwnd and user32.IsWindow(h)
+        ]
+        if self._target_hwnd and self._target_hwnd in hidden_targets:
+            return self._target_hwnd
+        if self._last_hidden_hwnd and self._last_hidden_hwnd in hidden_targets:
+            return self._last_hidden_hwnd
+        if hidden_targets:
+            return hidden_targets[0]
+        if self._target_hwnd and user32.IsWindow(self._target_hwnd):
+            return self._target_hwnd
+        return 0
+
+    def quick_switch_hidden_window(self) -> None:
+        """Jump straight to the hidden/target window, or return to the previous window."""
+        target = self._resolve_switch_target()
+        if not target:
+            self._set_status("Chưa có cửa sổ mục tiêu hoặc cửa sổ đang ẩn để chuyển qua.")
+            return
+
+        fg_raw = user32.GetForegroundWindow()
+        fg_int = int(fg_raw) if fg_raw else 0
+        fg_app = resolve_app_window(fg_int) if fg_int else 0
+        current = fg_app or fg_int
+
+        if current == target:
+            # Currently focused on the hidden/target window -> switch back to previous visible app
+            ret = self._return_hwnd
+            if (
+                not ret
+                or ret == target
+                or ret == self._self_hwnd
+                or not user32.IsWindow(ret)
+            ):
+                visible_apps = enumerate_windows(
+                    hidden_hwnds=self.controller.hidden_hwnds,
+                    exclude_pid=self._pid,
+                    preserve_z_order=True,
+                )
+                ret = next(
+                    (w.hwnd for w in visible_apps if w.hwnd != target and not w.is_hidden),
+                    0,
+                )
+            if not ret:
+                self._set_status("Không tìm thấy cửa sổ đang hiện nào khác để quay về.")
+                return
+            activate_window(ret)
+            self._set_status(f"Đã quay lại '{get_window_title(ret) or hex(ret)}'.")
+        else:
+            # Remember where we came from (if it's a normal other window) and jump to target
+            if current and current != self._self_hwnd and user32.IsWindow(current):
+                self._return_hwnd = current
+            self.controller.activate_window_and_keep_hidden(target)
+            self._set_status(
+                f"Đã chuyển qua '{get_window_title(target) or hex(target)}' (vẫn ẩn khỏi Taskbar)."
+            )
 
     def restore_all_windows(self) -> None:
         hidden_targets = [
@@ -881,7 +752,6 @@ class TaskbarHiderApp:
         if self._is_closing:
             return
         self._is_closing = True
-        self.switcher._close_popup()
         self.controller.shutdown()
         self.root.destroy()
 

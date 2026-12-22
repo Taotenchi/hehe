@@ -1,11 +1,11 @@
-# Ẩn Biểu Tượng Taskbar (Giữ Alt + Tab) — Windows 11
+# Ẩn Biểu Tượng Taskbar — Windows 11
 
-Chương trình Python (chỉ dùng thư viện chuẩn `tkinter` + `ctypes`, không cần cài thêm package) cho phép bạn chọn bất kỳ cửa sổ ứng dụng nào đang mở và nhấn phím tắt toàn cục để **ẩn biểu tượng ứng dụng khỏi Taskbar** trong khi:
+Chương trình Python (chỉ dùng thư viện chuẩn `tkinter` + `ctypes`, không cần cài thêm package) cho phép bạn chọn bất kỳ cửa sổ ứng dụng nào đang mở và nhấn phím tắt để **ẩn biểu tượng ứng dụng khỏi Taskbar** trong khi ứng dụng vẫn hoạt động bình thường (Wi-Fi, tải dữ liệu, phát nhạc, tiến trình nền không bị ảnh hưởng).
 
-- Ứng dụng **vẫn hoạt động bình thường** (Wi-Fi, tải dữ liệu, phát nhạc, tiến trình nền hoàn toàn không bị ảnh hưởng).
-- **Ứng dụng vẫn xuất hiện trong `Alt + Tab` tích hợp**: Khi có ít nhất một ứng dụng đang ẩn Taskbar, nhấn `Alt + Tab` (hoặc `Alt + Shift + Tab`) sẽ hiện bộ chuyển cửa sổ tích hợp bao gồm cả các ứng dụng đang ẩn Taskbar; thả `Alt` để chuyển thẳng sang cửa sổ đó mà biểu tượng vẫn tiếp tục ẩn khỏi Taskbar.
-- Nhấn lại phím tắt một lần nữa để **hiện lại biểu tượng trên Taskbar**.
-- **Không hiện icon lông vũ Python trên Taskbar** (tự ẩn biểu tượng của chính công cụ khỏi Taskbar, có thể ẩn hẳn cửa sổ vào nền và gọi lại bằng phím tắt `Ctrl + Alt + M`).
+## Hành vi chuyển cửa sổ
+
+- **`Alt + Tab` (gốc của Windows)**: Chỉ hiển thị các ứng dụng đang hiện (ứng dụng đã ẩn không xuất hiện trong Taskbar lẫn `Alt + Tab`).
+- **`Alt + 1`**: Nhảy thẳng sang cửa sổ đang ẩn; nhấn **`Alt + 1`** lần nữa để quay lại ngay ứng dụng trước đó.
 
 ## Cách chạy
 
@@ -18,11 +18,12 @@ Chương trình Python (chỉ dùng thư viện chuẩn `tkinter` + `ctypes`, kh
   python main.py
   ```
 
-## Phím tắt mặc định
+## Phím tắt mặc định (có thể đổi trong app)
 
 - **`Ctrl + Alt + H`**: Ẩn / Hiện biểu tượng của **cửa sổ đã chọn** khỏi Taskbar.
-- **`Ctrl + Alt + Shift + H`**: Ẩn / Hiện biểu tượng của **cửa sổ đang active (đang mở trước mặt)** khỏi Taskbar.
-- **`Ctrl + Alt + M`**: Ẩn / Hiện **cửa sổ công cụ này** (ẩn vào nền mà không cần icon trên Taskbar hay System Tray).
+- **`Ctrl + Alt + Shift + H`**: Ẩn / Hiện biểu tượng của **cửa sổ đang active**.
+- **`Alt + 1`**: Chuyển thẳng qua **cửa sổ đang ẩn**, bấm **`Alt + 1`** lần nữa để quay về ứng dụng trước đó.
+- **`Ctrl + Alt + M`**: Ẩn / Hiện **cửa sổ công cụ này** (ẩn vào nền mà không hiện icon trên Taskbar hay System Tray).
 
 ## Kiểm thử
 
